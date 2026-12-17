@@ -215,7 +215,7 @@ jobs:
           # mac80211 is needed by every driver EXCEPT the Realtek out-of-tree one,
           # which ships its own stack. Add it unless that path is chosen.
           if [ "$DRIVER" != "rtl88xxau_oot" ]; then
-            echo "CONFIG_MAC80211=m" >> arch/arm64/configs/gki_defconfig
+            printf "CONFIG_MAC80211=m\n# CONFIG_MAC80211_LEDS is not set\n# CONFIG_LEDS_TRIGGERS is not set\n" >> arch/arm64/configs/gki_defconfig
           fi
 
           # Driver-specific in-tree symbols
@@ -256,7 +256,7 @@ jobs:
             rtl88xxau_oot)
               # out-of-tree (RTL8812AU/8814AU/8821AU) - built in a later step.
               # Only mac80211/cfg80211 base is needed here; driver brings the rest.
-              echo "CONFIG_MAC80211=m" >> arch/arm64/configs/gki_defconfig ;;
+              printf "CONFIG_MAC80211=m\n# CONFIG_MAC80211_LEDS is not set\n# CONFIG_LEDS_TRIGGERS is not set\n" >> arch/arm64/configs/gki_defconfig ;;
             *)
               echo "::error::Unknown driver $DRIVER"; exit 1 ;;
           esac
