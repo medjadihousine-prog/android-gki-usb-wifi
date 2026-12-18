@@ -1,234 +1,67 @@
-# that device you can just press Run with no changes.
+name: Build Wi-Fi modules (auto)
+
 on:
   workflow_dispatch:
     inputs:
-      kbranch:
-        description: "ACK branch matching your kernel: android12-5.10 | android13-5.15 | android14-5.15 | android14-6.1 | android15-6.6 | android16-6.12"
+      profile:
+        description: "Paste your device-profile.txt output here"
         required: true
-        default: "android13-5.15"
-      kcommit:
-        description: "Exact ACK commit from detect.sh, or 'auto' to use the newest commit on kbranch (use auto when your own commit isn't public)."
-        required: true
-        default: "4ea0fcb5d1308f2f5a5dec0a3a5c8f1b261e00c7"
-      clang_ver:
-        description: "Android Clang version (e.g. clang-r450784e). See device-profile.txt / notes."
-        required: true
-        default: "clang-r450784e"
-      btf:
-        description: "Keep CONFIG_DEBUG_INFO_BTF? (y = device has BTF=y)"
-        required: true
-        default: "y"
-      lto:
-        description: "LTO mode to match device: full | thin | none"
-        required: true
-        default: "full"
       driver:
-        description: "Driver: mt76x2u | mt76x0u | mt7601u | rt2800usb | ath9k_htc | rtl8xxxu | rtl88xxau_oot"
+        description: "Driver to build"
         required: true
-        default: "mt76x2u"
-      usb_id:
-        description: "Your adapter's USB ID from detect.sh, e.g. 2357:010c. Optional; only needed when it differs from the driver's default."
-        required: false
-        default: ""
-      oot_repo:
-        description: "For rtl88xxau_oot only: git URL of the out-of-tree driver"
-        required: false
-        default: "https://github.com"
-      oot_branch:
-        description: "For rtl88xxau_oot only: branch/tag of that repo"
-        required: false
-        default: "v5.6.4.2"
+        default: "ath9k_htc"
+        type: choice
+        options:
+          - ath9k_htc
+          - mt76x2u
+          - mt76x0u
+          - mt7601u
+          - rt2800usb
+          - rtl8xxxu
+          - rtl88xxau_oot
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout repo (needed for packaging/ templates)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Show inputs
-        run: |
-          echo "branch  = ${{ github.event.inputs.kbranch }}"
-          echo "commit  = ${{ github.event.inputs.kcommit }}"
-          echo "clang   = ${{ github.event.inputs.clang_ver }}"
-          echo "btf     = ${{ github.event.inputs.btf }}"
-          echo "lto     = ${{ github.event.inputs.lto }}"
-          echo "driver  = ${{ github.event.inputs.driver }}"
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
-          df -h
-
-      - name: Install deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            lz4 cpio kmod git curl zip file dwarves
-          pahole --version
-
-      - name: Resolve and verify kernel commit
+      - name: Parse profile and trigger build
         env:
-          BR: ${{ github.event.inputs.kbranch }}
-          IN: ${{ github.event.inputs.kcommit }}
-        run: |
-          set -e
-          H="$IN"
-
-          case "$H" in
-            ""|auto|AUTO|tip|latest|head|HEAD)
-              echo "resolving newest commit on $BR ..."
-              JSON=$(curl -sf "https://googlesource.com" | tail -n +2)
-              H=$(printf '%s' "$JSON" | grep -o '"commit": *"[0-9a-f]\{40\}"' | head -1 | grep -o '[0-9a-f]\{40\}')
-              if [ -z "$H" ]; then
-                echo "::error::Could not resolve the newest commit on branch '$BR'. Check the branch name against https://android.com"
-                exit 1
-              fi
-              echo "$BR tip = $H"
-              ;;
-          esac
-
-          CODE=$(curl -s -o /dev/null -w '%{http_code}' \
-            "https://googlesource.com")
-          echo "gitiles HTTP $CODE for $H"
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Commit $H is not public on the Android Common Kernel tree. Re-run this workflow with kcommit = auto."
-            exit 1
-          fi
-
-          echo "KCOMMIT=$H" >> "$GITHUB_ENV"
-
-      - name: Fetch kernel source (exact commit)
-        run: |
-          mkdir -p ks
-          URL="https://googlesource.com{KCOMMIT}.tar.gz"
-          ok=0
-          for try in 1 2 3 4 5; do
-            echo "kernel source download, attempt $try ..."
-            rm -f k.tar.gz
-            if curl -fsSL --retry 3 --retry-delay 3 --retry-all-errors \
-                 --http1.1 "$URL" -o k.tar.gz \
-               && gzip -t k.tar.gz 2>/dev/null; then
-              ok=1; break
-            fi
-            echo "  incomplete/corrupt, retrying..."; sleep 5
-          done
-          if [ "$ok" != "1" ]; then
-            echo "::error::Could not download the kernel source archive after 5 attempts."
-            exit 1
-          fi
-          tar -xzf k.tar.gz -C ks
-          rm -f k.tar.gz
-          ls ks/Makefile && head -3 ks/Makefile
-
-      - name: Patch drivers for GKI KMI limits
-        working-directory: ks
-        env:
+          PROFILE: ${{ github.event.inputs.profile }}
           DRIVER: ${{ github.event.inputs.driver }}
         run: |
-          if [ "$DRIVER" = "mt7601u" ]; then
-            F=$(grep -rl 'firmware_request_cache' drivers/net/wireless/mediatek/mt7601u/ | head -1)
-            if [ -n "$F" ]; then
-              echo "patching $F (firmware_request_cache -> no-op)"
-              LINE=$(grep -n 'firmware_request_cache(' "$F" | head -1 | cut -d: -f1)
-              sed -i "${LINE}i #define firmware_request_cache(d, n) (0) /* GKI: symbol not in KMI */" "$F"
-              grep -n -B1 -A1 'firmware_request_cache' "$F" | head -20
-            else
-              echo "note: firmware_request_cache not found in mt7601u sources"
-            fi
-          elif [ "$DRIVER" = "ath9k_htc" ]; then
-            echo "patching ath9k_htc for Unisoc KMI (usb_get_urb & rfkill_pause_polling)"
-            python3 -c '
-          p = "drivers/net/wireless/ath/ath9k/hif_usb.c"
-          s = open(p).read()
-          s = s.replace("usb_get_urb(urb);", "/* usb_get_urb removed for KMI */")
-          s = s.replace("usb_free_urb(urb);", "/* usb_free_urb removed for KMI */")
-          open(p, "w").write(s)
-          '
-            sed -i 's/rfkill_pause_polling([^)]*);//g' drivers/net/wireless/ath/ath9k/htc_drv_main.c
-          else
-            echo "no KMI patches needed for $DRIVER"
-          fi
+          echo "$PROFILE" > profile.txt
+          KBRANCH=$(grep -E '^kbranch=' profile.txt | cut -d= -f2 | tr -d ' \r')
+          KCOMMIT=$(grep -E '^kcommit=' profile.txt | cut -d= -f2 | tr -d ' \r')
+          CLANG=$(grep -E '^clang_ver=' profile.txt | cut -d= -f2 | tr -d ' \r')
+          BTF=$(grep -E '^btf=' profile.txt | cut -d= -f2 | tr -d ' \r')
+          LTO=$(grep -E '^lto=' profile.txt | cut -d= -f2 | tr -d ' \r')
+          USBID=$(grep -E '^usb_id=' profile.txt | cut -d= -f2 | tr -d ' \r')
 
-      - name: Fetch Android Clang
-        run: |
-          mkdir -p clang
-          CV="${{ github.event.inputs.clang_ver }}"
-          got=0
-          fetch() {
-            for try in 1 2 3; do
-              if curl -fsSL --retry 3 --retry-delay 2 "$1" -o c.tar.gz \
-                 && file c.tar.gz | grep -q gzip; then return 0; fi
-              echo "   retry $try failed"; sleep 3
-            done
-            return 1
-          }
-          for BR in android12-release android13-release android14-release android15-release android16-release main master; do
-            URL="https://googlesource.com"
-            echo "Trying $BR ..."
-            if fetch "$URL"; then
-              tar -xzf c.tar.gz -C clang && got=1 && echo "OK from $BR" && break
-            fi
-            rm -f c.tar.gz
-          done
-          if [ "$got" != "1" ]; then
-            echo "::error::Could not fetch $CV from any known branch (after retries)."
-            exit 1
-          fi
-          clang/bin/clang --version
+          echo "KBRANCH=$KBRANCH" >> $GITHUB_ENV
+          echo "KCOMMIT=$KCOMMIT" >> $GITHUB_ENV
+          echo "CLANG=$CLANG" >> $GITHUB_ENV
+          echo "BTF=$BTF" >> $GITHUB_ENV
+          echo "LTO=$LTO" >> $GITHUB_ENV
+          echo "USBID=$USBID" >> $GITHUB_ENV
 
-      - name: Sanity-check workflow shell blocks
-        run: |
-          echo "checking driver case block syntax..."
-          sh -n .github/workflows/../../scripts/detect.sh && echo "detect.sh OK"
-          sh -n scripts/install.sh && echo "install.sh OK"
-          sh -n packaging/service.sh && echo "service.sh OK"
-          sh -n packaging/action.sh && echo "action.sh OK"
-
-      - name: Configure
-        working-directory: ks
-        env:
-          DRIVER: ${{ github.event.inputs.driver }}
-          BTF: ${{ github.event.inputs.btf }}
-          LTO: ${{ github.event.inputs.lto }}
-        run: |
-          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-
-          {
-            echo "CONFIG_WLAN=y"
-            echo "CONFIG_CFG80211=m"
-            echo "CONFIG_USB=y"
-          } >> arch/arm64/configs/gki_defconfig
-
-          if [ "$DRIVER" != "rtl88xxau_oot" ]; then
-            printf "CONFIG_MAC80211=m\n# CONFIG_MAC80211_LEDS is not set\n# CONFIG_LEDS_TRIGGERS is not set\n" >> arch/arm64/configs/gki_defconfig
-          fi
-
-          case "$DRIVER" in
-            mt76x2u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT76_CORE=m CONFIG_MT76_USB=m \
-                CONFIG_MT76x02_LIB=m CONFIG_MT76x02_USB=m \
-                CONFIG_MT76x2_COMMON=m CONFIG_MT76x2U=m >> arch/arm64/configs/gki_defconfig ;;
-            mt76x0u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT76_CORE=m CONFIG_MT76_USB=m \
-                CONFIG_MT76x02_LIB=m CONFIG_MT76x02_USB=m \
-                CONFIG_MT76x0_COMMON=m CONFIG_MT76x0U=m >> arch/arm64/configs/gki_defconfig ;;
-            mt7601u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT7601U=m >> arch/arm64/configs/gki_defconfig ;;
-            rt2800usb)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_RALINK=y \
-                CONFIG_RT2X00=m CONFIG_RT2X00_LIB_USB=m \
-                CONFIG_RT2800USB=m \
-                CONFIG_RT2800USB_RT33XX=y CONFIG_RT2800USB_RT35XX=y \
-                CONFIG_RT2800USB_RT3573=y CONFIG_RT2800USB_RT53XX=y \
-                CONFIG_RT2800USB_RT55XX=y CONFIG_RT2800USB_UNKNOWN=y >> arch/arm64/configs/gki_defconfig ;;
-            ath9k_htc)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_ATH=y \
+      - name: Run main build workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'build.yml',
+              ref: 'main',
+              inputs: {
+                kbranch: process.env.KBRANCH,
+                kcommit: process.env.KCOMMIT,
+                clang_ver: process.env.CLANG,
+                btf: process.env.BTF || 'y',
+                lto: process.env.LTO || 'full',
+                driver: '${{ github.event.inputs.driver }}',
+                usb_id: process.env.USBID || ''
+              }
+            });
